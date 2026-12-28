@@ -1,12 +1,14 @@
 import {
-  cookieAppliesToHost, cookieKey, cookieUrl, createSnapshot, formatExpiration,
-  jwtExpiration, parseSnapshot, planCookie, renameDetails, summarizePlan
+  buildQuickCookies, cookieAppliesToHost, cookieKey, cookieUrl, createSnapshot,
+  findJwtCookies, formatExpiration, jwtExpiration, parseImportInput,
+  patchSnapshotCookies, planCookie, renameDetails, resolveSnapshotTokenTarget, summarizePlan
 } from "./cookie-model.js";
 
 const refs = Object.fromEntries([
-  "site-avatar", "site-host", "site-count", "saved-count", "target-host", "cookie-list",
-  "cookie-search", "select-all", "selected-count", "snapshot-name", "saved-list", "saved-search",
-  "json-input", "preview-panel", "preview-title", "preview-count", "preview-note",
+  "app-version", "site-avatar", "site-host", "site-count", "saved-count", "target-host",
+  "cookie-list", "cookie-search", "select-all", "selected-count", "snapshot-name",
+  "saved-list", "saved-search", "json-input", "token-name-bar", "token-cookie-name",
+  "token-cookie-chips", "preview-panel", "preview-title", "preview-count", "preview-note",
   "preview-list", "import-button", "notice", "save-button", "copy-button"
 ].map((id) => [id, document.getElementById(id)]));
 
@@ -18,6 +20,9 @@ const state = {
   profiles: [],
   editingCookie: null,
   editingProfile: null,
+  pickingToken: null,
+  parsedInput: null,
+  lastTokenCookieByHost: {},
   snapshot: null,
   planned: [],
   selectedPreview: new Set(),
@@ -279,6 +284,78 @@ async function renameProfile(id, input) {
   notice(`已重命名为「${name}」`);
 }
 
+async function startSnapshotTokenUpdate(profileId) {
+  const profile = state.profiles.find((item) => item.id === profileId);
+  if (!profile) throw new Error("快照已变化，请刷新后重试");
+  const text = await navigator.clipboard.readText();
+  const parsed = parseImportInput(text);
+  if (parsed.kind === "snapshot") {
+    throw new Error("剪贴板是完整快照 JSON，请直接点击「导入」");
+  }
+  if (parsed.kind === "pairs") {
+    await applySnapshotTokenUpdate(profileId, parsed, null);
+    return;
+  }
+  const { autoName, candidates } = resolveSnapshotTokenTarget(profile);
+  if (autoName) {
+    await applySnapshotTokenUpdate(profileId, parsed, autoName);
+    return;
+  }
+  if (!candidates.length) {
+    throw new Error("该快照没有可替换的 Cookie");
+  }
+  state.pickingToken = { id: profileId, parsed, candidates };
+  renderSaved();
+}
+
+async function applySnapshotTokenUpdate(profileId, parsed, targetCookieName) {
+  const profile = state.profiles.find((item) => item.id === profileId);
+  if (!profile) throw new Error("快照已变化，请刷新后重试");
+  const { snapshot: updatedSnapshot, updatedNames } = patchSnapshotCookies(
+    profile.snapshot, parsed, targetCookieName
+  );
+  const profiles = state.profiles.map((item) => {
+    if (item.id !== profileId) return item;
+    const next = { ...item, snapshot: updatedSnapshot };
+    if (targetCookieName) next.tokenCookieName = targetCookieName;
+    return next;
+  });
+  await chrome.storage.local.set({ profiles });
+  state.profiles = profiles;
+  state.pickingToken = null;
+  renderSaved();
+
+  const existing = await readTargetCookies();
+  const planned = updatedSnapshot.cookies.map((cookie) => planCookie(cookie, state.tab.url, state.storeId));
+  const selected = new Set(planned.flatMap((item, index) => item.status === "ready" ? [index] : []));
+  const plan = summarizePlan(planned, existing, "overwrite", selected);
+  const { written, failures } = await writePlannedCookies(plan, selected);
+  await refreshCookies();
+
+  const expInfo = parsed.kind === "token" && parsed.jwtExp !== null ? formatExpiration(parsed.jwtExp) : null;
+  const expSuffix = expInfo ? `（${expInfo.relative}）` : "";
+  const label = updatedNames.join("、");
+  if (failures.length) {
+    notice(`已更新快照 ${label}；写入成功 ${written} 项，失败 ${failures.length} 项：${failures.slice(0, 2).join("；")}`, true);
+  } else {
+    notice(`已更新 ${label} 并导入 ${written} 项${expSuffix}`);
+  }
+}
+
+function createTokenChip(cookie, activeName, onSelect) {
+  const exp = jwtExpiration(cookie.value);
+  const expInfo = exp !== null ? formatExpiration(exp) : null;
+  const isExpired = Boolean(expInfo?.relative.startsWith("已过期"));
+  const parts = [cookie.name];
+  if (exp !== null) parts.push(isExpired ? "JWT·已过期" : "JWT");
+  const classes = ["chip"];
+  if (activeName && cookie.name === activeName) classes.push("active");
+  if (isExpired) classes.push("expired");
+  const chip = button(parts.join(" · "), classes.join(" "), onSelect);
+  if (expInfo) chip.title = `JWT 过期时间：${expInfo.absolute}`;
+  return chip;
+}
+
 function renderSaved() {
   refs["saved-count"].textContent = state.profiles.length;
   refs["saved-list"].replaceChildren();
@@ -326,27 +403,103 @@ function renderSaved() {
     const actions = document.createElement("span");
     actions.className = "saved-actions";
     actions.append(
+      button("换 Token", "", () => run(() => startSnapshotTokenUpdate(profile.id))),
       button("导入", "", () => {
         refs["json-input"].value = JSON.stringify(profile.snapshot, null, 2);
         showView("import");
-        run(previewImport);
+        run(() => previewImport());
       }),
       button("复制", "", () => run(() => copySnapshot(profile.snapshot))),
       button("重命名", "", () => { state.editingProfile = profile.id; renderSaved(); }),
       button("删除", "delete", () => run(() => deleteProfile(profile.id)))
     );
     if (state.editingProfile !== profile.id) info.append(actions);
+    if (state.pickingToken?.id === profile.id) {
+      const picker = document.createElement("div");
+      picker.className = "token-picker";
+      const header = document.createElement("div");
+      header.className = "token-picker-title";
+      const label = document.createElement("span");
+      label.textContent = "选择要替换的 Cookie（下次将自动记住）";
+      header.append(label, button("取消", "", () => { state.pickingToken = null; renderSaved(); }));
+      const chips = document.createElement("div");
+      chips.className = "token-chips";
+      for (const cookie of state.pickingToken.candidates) {
+        chips.append(createTokenChip(cookie, null, () => {
+          run(() => applySnapshotTokenUpdate(profile.id, state.pickingToken.parsed, cookie.name));
+        }));
+      }
+      picker.append(header, chips);
+      info.append(picker);
+    }
     row.append(symbol, info);
     refs["saved-list"].append(row);
   }
 }
 
-// 预览与执行共用同一计划，确保展示的冲突处理就是最终写入行为。
-async function previewImport() {
-  state.snapshot = parseSnapshot(refs["json-input"].value);
+async function readTargetCookies() {
   const all = await chrome.cookies.getAll({ storeId: state.storeId });
   const target = new URL(state.tab.url);
-  state.existing = all.filter((cookie) => cookieAppliesToHost(cookie, target.hostname, target.protocol));
+  return all.filter((cookie) => cookieAppliesToHost(cookie, target.hostname, target.protocol));
+}
+
+function setPolicy(value) {
+  const radio = document.querySelector(`input[name="policy"][value="${value}"]`);
+  if (radio) radio.checked = true;
+}
+
+function renderTokenChips(existing, activeName) {
+  const jwtCookies = findJwtCookies(existing);
+  const seen = new Set();
+  const ordered = [...jwtCookies, ...existing].filter((cookie) => {
+    if (seen.has(cookie.name)) return false;
+    seen.add(cookie.name);
+    return true;
+  });
+  refs["token-cookie-chips"].replaceChildren();
+  for (const cookie of ordered) {
+    refs["token-cookie-chips"].append(createTokenChip(cookie, activeName, () => {
+      refs["token-cookie-name"].value = cookie.name;
+      run(() => previewImport(true));
+    }));
+  }
+}
+
+// 预览与执行共用同一计划，确保展示的冲突处理就是最终写入行为。
+async function previewImport(preserveTokenName = false) {
+  const parsed = parseImportInput(refs["json-input"].value);
+  state.parsedInput = parsed;
+  state.existing = await readTargetCookies();
+  const target = new URL(state.tab.url);
+
+  if (parsed.kind === "snapshot") {
+    refs["token-name-bar"].classList.add("hidden");
+    if (!preserveTokenName) setPolicy("skip");
+    state.snapshot = parsed.snapshot;
+  } else if (parsed.kind === "pairs") {
+    refs["token-name-bar"].classList.add("hidden");
+    setPolicy("overwrite");
+    state.snapshot = buildQuickCookies(parsed.pairs, state.existing, state.tab.url);
+  } else {
+    setPolicy("overwrite");
+    const jwtCookies = findJwtCookies(state.existing);
+    const cookieName = preserveTokenName
+      ? refs["token-cookie-name"].value.trim()
+      : jwtCookies.length === 1
+        ? jwtCookies[0].name
+        : state.lastTokenCookieByHost[target.hostname] || "";
+    refs["token-cookie-name"].value = cookieName;
+    renderTokenChips(state.existing, cookieName);
+    refs["token-name-bar"].classList.remove("hidden");
+    if (!cookieName) {
+      state.snapshot = null;
+      refs["preview-panel"].classList.add("hidden");
+      queueMicrotask(() => refs["token-cookie-name"].focus());
+      return;
+    }
+    state.snapshot = buildQuickCookies([{ name: cookieName, value: parsed.token }], state.existing, state.tab.url);
+  }
+
   state.planned = state.snapshot.cookies.map((cookie) => planCookie(cookie, state.tab.url, state.storeId));
   state.selectedPreview = new Set(state.planned.flatMap((item, index) => item.status === "ready" ? [index] : []));
   refs["preview-panel"].classList.remove("hidden");
@@ -396,19 +549,32 @@ function renderPreview() {
   refs["import-button"].textContent = `导入 ${plan.filter((item, index) => state.selectedPreview.has(index) && item.action === "write").length} 项到当前站点`;
 }
 
-async function importCookies() {
-  const policy = document.querySelector('input[name="policy"]:checked').value;
-  const plan = summarizePlan(state.planned, state.existing, policy, state.selectedPreview);
+async function writePlannedCookies(plan, selectedIndices) {
   let written = 0;
   const failures = [];
   for (const [index, item] of plan.entries()) {
-    if (!state.selectedPreview.has(index) || item.action !== "write") continue;
+    if (!selectedIndices.has(index) || item.action !== "write") continue;
     try {
       const result = await chrome.cookies.set(item.details);
       if (!result) throw new Error("浏览器拒绝写入");
       written++;
     } catch (error) {
       failures.push(`${item.cookie.name}: ${error.message}`);
+    }
+  }
+  return { written, failures };
+}
+
+async function importCookies() {
+  const policy = document.querySelector('input[name="policy"]:checked').value;
+  const plan = summarizePlan(state.planned, state.existing, policy, state.selectedPreview);
+  const { written, failures } = await writePlannedCookies(plan, state.selectedPreview);
+  if (state.parsedInput?.kind === "token" && written > 0) {
+    const host = new URL(state.tab.url).hostname;
+    const cookieName = refs["token-cookie-name"].value.trim();
+    if (cookieName) {
+      state.lastTokenCookieByHost = { ...state.lastTokenCookieByHost, [host]: cookieName };
+      await chrome.storage.local.set({ lastTokenCookieByHost: state.lastTokenCookieByHost });
     }
   }
   await refreshCookies();
@@ -418,7 +584,7 @@ async function importCookies() {
     notice(`已导入 ${written} 项 Cookie`);
   }
   if (written) {
-    await previewImport();
+    await previewImport(state.parsedInput?.kind === "token");
   }
 }
 
@@ -444,20 +610,29 @@ document.getElementById("paste-button").addEventListener("click", () => run(asyn
   refs["json-input"].value = await navigator.clipboard.readText();
   await previewImport();
 }));
-document.getElementById("preview-button").addEventListener("click", () => run(previewImport));
+document.getElementById("preview-button").addEventListener("click", () => run(() => previewImport()));
 document.querySelectorAll('input[name="policy"]').forEach((input) => input.addEventListener("change", () => {
   if (state.snapshot) renderPreview();
 }));
 refs["json-input"].addEventListener("input", () => {
   state.snapshot = null;
+  state.parsedInput = null;
+  refs["token-cookie-name"].value = "";
+  refs["token-name-bar"].classList.add("hidden");
   refs["preview-panel"].classList.add("hidden");
+});
+refs["token-cookie-name"].addEventListener("input", () => {
+  if (state.parsedInput?.kind === "token") run(() => previewImport(true));
 });
 refs["import-button"].addEventListener("click", () => run(importCookies));
 
+refs["app-version"].textContent = `v${chrome.runtime.getManifest().version}`;
+
 await run(async () => {
   await readActiveTab();
-  const stored = await chrome.storage.local.get({ profiles: [] });
+  const stored = await chrome.storage.local.get({ profiles: [], lastTokenCookieByHost: {} });
   state.profiles = stored.profiles;
+  state.lastTokenCookieByHost = stored.lastTokenCookieByHost || {};
   renderSaved();
   await refreshCookies();
 });

@@ -96,6 +96,19 @@ input::placeholder, textarea::placeholder { color: #9aa9a0; }
 .saved-actions { display: flex; gap: 13px; align-items: center; margin-top: 7px; }
 .saved-actions button { border: 0; background: none; color: var(--green); font-size: 11px; font-weight: 700; padding: 4px 0; }
 .saved-actions .delete { color: var(--red); }
+.token-picker { margin-top: 8px; padding: 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--canvas); }
+.token-picker-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 10px; color: var(--muted); }
+.token-picker-title button { border: 0; background: none; color: var(--muted); font-size: 10px; padding: 0; }
+.token-bar { margin: 0 22px 14px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 5px; background: var(--canvas); }
+.token-bar .field-label { display: block; margin: 0 0 6px; }
+.token-bar-row { display: flex; gap: 8px; }
+.token-bar-row input { width: 100%; height: 31px; padding: 0 9px; font-size: 11px; }
+.token-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.token-chips:empty { display: none; }
+.chip { border: 1px solid var(--line); border-radius: 4px; background: var(--white); color: var(--ink); padding: 3px 7px; font-size: 10px; font-weight: 650; }
+.chip:hover { border-color: var(--green); color: var(--green); }
+.chip.active { border-color: var(--green); background: var(--green-wash); color: var(--green); }
+.chip.expired { border-color: #f0d2cf; background: var(--red-wash); color: var(--red); }
 .empty { padding: 42px 26px; text-align: center; color: var(--muted); font-size: 12px; line-height: 1.7; }
 .target-line { margin: 0 22px 18px; padding: 10px 12px; display: flex; justify-content: space-between; gap: 12px; background: var(--green-wash); color: var(--green); border-radius: 5px; font-size: 11px; }
 .target-line strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -54,8 +54,8 @@ export function cookieKey(cookie) {
   return `${cookie.name}\u0000${cookie.domain.replace(/^\./, "").toLowerCase()}\u0000${cookie.path}`;
 }
 
-// JWT 只用于展示过期声明；payload 未经签名校验，不参与导入决策。
-export function jwtExpiration(value) {
+// 解析 JWT payload 仅用于识别与展示声明，不做签名校验。
+function parseJwtPayload(value) {
   if (typeof value !== "string") return null;
   let decoded;
   try {
@@ -66,11 +66,206 @@ export function jwtExpiration(value) {
   const parts = decoded.split(".");
   if (parts.length !== 3 || parts.some((part) => !/^[A-Za-z0-9_-]+$/.test(part))) return null;
   try {
-    const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
-    return Number.isFinite(payload.exp) && payload.exp >= 0 ? payload.exp : null;
+    const normalized = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized.padEnd(normalized.length + ((4 - normalized.length % 4) % 4), "=");
+    const payload = JSON.parse(atob(padded));
+    return payload && typeof payload === "object" && !Array.isArray(payload) ? payload : null;
   } catch {
     return null;
   }
+}
+
+// JWT 只用于展示过期声明；payload 未经签名校验，不参与导入决策。
+export function jwtExpiration(value) {
+  const payload = parseJwtPayload(value);
+  return payload && Number.isFinite(payload.exp) && payload.exp >= 0 ? payload.exp : null;
+}
+
+export function findJwtCookies(cookies) {
+  return cookies.filter((cookie) => parseJwtPayload(cookie.value) !== null);
+}
+
+// 统一识别快照 JSON、Cookie 键值对串与裸 Token，减少手动切换导入方式。
+export function parseImportInput(text) {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (!trimmed) throw new Error("请输入或粘贴内容");
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    return { kind: "snapshot", snapshot: parseSnapshot(trimmed) };
+  }
+  const stripped = trimmed.replace(/^\s*cookie\s*:\s*/i, "");
+  const segments = stripped.split(/[;\r\n]+/).map((item) => item.trim()).filter(Boolean);
+  const pairPattern = /^([!#$%&'*+\-.^_`|~0-9A-Za-z]+)=(.+)$/;
+  if (segments.length > 0 && segments.every((segment) => {
+    const match = segment.match(pairPattern);
+    if (!match || match[2].includes(";")) return false;
+    // 单段时排除纯 = 填充，避免把 base64 Token 误判成 name=value。
+    return !(segments.length === 1 && /^=+$/.test(match[2]));
+  })) {
+    const pairs = segments.map((segment) => {
+      const idx = segment.indexOf("=");
+      return { name: segment.slice(0, idx), value: segment.slice(idx + 1) };
+    });
+    return { kind: "pairs", pairs };
+  }
+  const token = trimmed.replace(/^\s*bearer\s+/i, "").trim();
+  if (token && !/[\s;]/.test(token)) {
+    return { kind: "token", token, jwtExp: jwtExpiration(token) };
+  }
+  throw new Error("无法识别的格式，请粘贴快照 JSON、Cookie 键值对或 Token");
+}
+
+// 替换值时同步过期时间，避免新 JWT 仍被旧 Cookie 过期时间拦下。
+export function applyTokenToCookie(cookie, newValue, nowSec = Date.now() / 1000) {
+  const next = { ...cookie, value: newValue };
+  const exp = jwtExpiration(newValue);
+  if (exp !== null) {
+    next.session = false;
+    next.expirationDate = exp;
+  } else if (next.expirationDate !== undefined && next.expirationDate <= nowSec) {
+    delete next.expirationDate;
+    next.session = true;
+  }
+  return next;
+}
+
+function dedupeByName(cookies) {
+  const seen = new Set();
+  return cookies.filter((cookie) => {
+    if (seen.has(cookie.name)) return false;
+    seen.add(cookie.name);
+    return true;
+  });
+}
+
+function pickExistingCookie(existingCookies, name, host) {
+  const matches = existingCookies.filter((cookie) => cookie.name === name);
+  if (!matches.length) return null;
+  return matches.sort((a, b) => {
+    const aExact = a.domain.replace(/^\./, "").toLowerCase() === host ? 0 : 1;
+    const bExact = b.domain.replace(/^\./, "").toLowerCase() === host ? 0 : 1;
+    if (aExact !== bExact) return aExact - bExact;
+    const aRoot = a.path === "/" ? 0 : 1;
+    const bRoot = b.path === "/" ? 0 : 1;
+    return aRoot - bRoot;
+  })[0];
+}
+
+// 优先继承当前站点同名 Cookie 的作用域与安全属性，减少手动补字段。
+export function buildQuickCookies(pairs, existingCookies, targetUrl, nowSec = Date.now() / 1000) {
+  const url = new URL(targetUrl);
+  const host = url.hostname.toLowerCase();
+  const cookies = pairs.map(({ name, value }) => {
+    const existing = pickExistingCookie(existingCookies, name, host);
+    if (existing) {
+      const base = Object.fromEntries(
+        FIELDS.filter((field) => existing[field] !== undefined)
+          .map((field) => [field, existing[field]])
+      );
+      return applyTokenToCookie(base, value, nowSec);
+    }
+    const created = {
+      name,
+      value,
+      domain: url.hostname,
+      path: "/",
+      hostOnly: true,
+      secure: url.protocol === "https:",
+      httpOnly: false,
+      sameSite: "lax"
+    };
+    const exp = jwtExpiration(value);
+    if (exp !== null && exp > nowSec) {
+      created.session = false;
+      created.expirationDate = exp;
+    } else {
+      created.session = true;
+    }
+    return created;
+  });
+  return {
+    format: FORMAT,
+    version: VERSION,
+    name: "快速导入",
+    source: url.hostname,
+    createdAt: new Date(nowSec * 1000).toISOString(),
+    cookies
+  };
+}
+
+// 记住上次替换的 Cookie 名，否则仅在快照含唯一 JWT 时自动命中。
+export function resolveSnapshotTokenTarget(profile, nowSec = Date.now() / 1000) {
+  const cookies = profile.snapshot?.cookies || [];
+  if (profile.tokenCookieName) {
+    const matched = cookies.find((cookie) => cookie.name === profile.tokenCookieName);
+    if (matched) return { autoName: profile.tokenCookieName, candidates: [matched] };
+  }
+  const uniqueJwt = dedupeByName(findJwtCookies(cookies));
+  if (uniqueJwt.length === 1) {
+    return { autoName: uniqueJwt[0].name, candidates: uniqueJwt };
+  }
+  const sortedJwt = [...uniqueJwt].sort((a, b) => {
+    const aExp = jwtExpiration(a.value);
+    const bExp = jwtExpiration(b.value);
+    const aExpired = aExp !== null && aExp <= nowSec ? 0 : 1;
+    const bExpired = bExp !== null && bExp <= nowSec ? 0 : 1;
+    return aExpired - bExpired;
+  });
+  const candidates = dedupeByName([...sortedJwt, ...cookies]);
+  return { autoName: null, candidates };
+}
+
+export function patchSnapshotCookies(snapshot, parsed, targetCookieName = null, nowSec = Date.now() / 1000) {
+  const cookies = snapshot.cookies.map((cookie) => ({ ...cookie }));
+  const updatedNames = [];
+  if (parsed.kind === "pairs") {
+    for (const { name, value } of parsed.pairs) {
+      let matched = false;
+      for (let i = 0; i < cookies.length; i++) {
+        if (cookies[i].name === name) {
+          cookies[i] = applyTokenToCookie(cookies[i], value, nowSec);
+          matched = true;
+        }
+      }
+      if (!matched) {
+        const added = {
+          name,
+          value,
+          domain: snapshot.source,
+          path: "/",
+          hostOnly: true,
+          secure: true,
+          httpOnly: false,
+          sameSite: "lax"
+        };
+        const exp = jwtExpiration(value);
+        if (exp !== null && exp > nowSec) {
+          added.session = false;
+          added.expirationDate = exp;
+        } else {
+          added.session = true;
+        }
+        cookies.push(added);
+      }
+      if (!updatedNames.includes(name)) updatedNames.push(name);
+    }
+  } else if (parsed.kind === "token") {
+    if (!targetCookieName) throw new Error("请指定要替换的 Cookie 名称");
+    let matched = false;
+    for (let i = 0; i < cookies.length; i++) {
+      if (cookies[i].name === targetCookieName) {
+        cookies[i] = applyTokenToCookie(cookies[i], parsed.token, nowSec);
+        matched = true;
+      }
+    }
+    if (!matched) throw new Error(`快照中未找到 Cookie：${targetCookieName}`);
+    updatedNames.push(targetCookieName);
+  } else {
+    throw new Error("不支持的更新格式");
+  }
+  return {
+    snapshot: { ...snapshot, createdAt: new Date(nowSec * 1000).toISOString(), cookies },
+    updatedNames
+  };
 }
 
 export function formatExpiration(seconds, now = Date.now()) {

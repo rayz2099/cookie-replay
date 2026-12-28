@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Cookie Relay",
   "description": "在开发环境之间保存和迁移 Cookie。",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "permissions": ["cookies", "storage", "tabs", "clipboardRead", "clipboardWrite"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "action": {
